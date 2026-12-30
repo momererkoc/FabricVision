@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>FabricVision</title>
+    <style>
+        body { font-family: system-ui, sans-serif; max-width: 1100px; margin: 0 auto; padding: 24px; }
+        .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+        canvas { width: 100%; background: #eee; border-radius: 8px; }
+        table { border-collapse: collapse; margin-top: 16px; }
+        td, th { border: 1px solid #ddd; padding: 6px 16px; text-align: left; }
+        @media (max-width: 700px) { .grid { grid-template-columns: 1fr; } }
+    </style>
+</head>
+<body>
+    <h1>FabricVision</h1>
+    <p><input type="file" id="file" accept="image/*" disabled></p>
+    <p>Confidence: <span id="value">0.25</span>
+        <input type="range" id="confidence" min="0.05" max="0.95" step="0.05" value="0.25"></p>
+    <p id="status">Loading model...</p>
+    <div class="grid">
+        <canvas id="input" width="512" height="512"></canvas>
+        <canvas id="output" width="512" height="512"></canvas>
+    </div>
+    <table id="table"></table>
+
+    <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/ort.min.js"></script>
+    <script type="module">
+        const SIZE = 512;
+        const STRIDE = 32;
+        const MODEL_URL = "best.onnx";
+        const COLORS = [[255,56,56], [255,159,26], [46,204,113], [52,152,219], [155,89,182]];
+        const CLASSES = ["needle_mark","yarn_missing","dirty_spot","oil_mark","hole"];
+        const fileInput = document.getElementById("file");
+        const slider = document.getElementById("confidence");
+        const value = document.getElementById("value");
+        const status = document.getElementById("status");
+        const table = document.getElementById("table");
+        const input = document.getElementById("input").getContext("2d", {willReadFrequently: true});
+        const output = document.getElementById("output").getContext("2d");
+        const session = await ort.InferenceSession.create(MODEL_URL);
+
+        fileInput.disabled = false;
+        status.textContent = "Choose a fabric image.";
+
+        let detections,protos, box, elapsed, inputWidth, inputHeight;
+
+        fileInput.onchange = async () => {
+            if (!fileInput.files[0]) return;
+            const image = await createImageBitmap(fileInput.files[0]);
+
+            const scale = Math.min(SIZE / image.width, SIZE / image.height);
+            const width = Math.round(image.width * scale);
+            const height = Math.round(image.height * scale);
+
+            inputWidth= Math.ceil(width / STRIDE) * STRIDE;
+            inputHeight = Math.ceil(height / STRIDE) * STRIDE;
+            box = { x: Math.floor((inputWidth -width) /2), y: Math.floor((inputHeight-height) / 2), width, height};
+
+            input.canvas.width = output.canvas.width = inputWidth;
+            input.canvas.height = output.canvas.height = inputHeight;
+
+            input.fillStyle = "rgb(144,144,144)";
+            input.fillRect(0, 0, inputWidth, inputHeight);
+            input.drawImage(image, box.x, box.y, width, height);
+
+            const total = inputWidth * inputHeight;
+            const pixels = input.getImageData(0,0,inputWidth,inputHeight).data;
+
+            const data = new Float32Array(3 * total);
+
+            for (let i=0; i < total; i++){
+                for (let c = 0; c<3;c++) data[c * total + i] = pixels[i*4+c] /255;
+            }
+            
+            status.textContent = "Running...";
+            const start = performance.now();
+            const result = await session.run({ images: new ort.Tensor("float32", data, [1,3,inputHeight, inputWidth])});
+            elapsed = performance.now() - start;
+            detections = result.output0;
+            protos = result.output1;
+
+            draw();
+        };
+
+        slider.oninput = () => {
+            value.textContent = slider.value;
+            if (detections) draw();
+        };
+
+        function draw() {
+            const frame = input.getImageData(0,0, inputWidth, inputHeight);
+            const union = new Uint8Array(inputWidth * inputHeight);
+            const [,, protoHeight, protoWidth] = protos.dims;
+            const protoSize = protoWidth * protoHeight;
+            const found = [];
+            const [, count, length] = detections.dims;
+
+            for (let n=0; n<count; n++) {
+                const row = detections.data.subarray(n * length, (n+1) * length);
+                if (row[4] < Number(slider.value)) continue;
+
+                const logits = new Float32Array(protoSize);
+                for (let k = 0; k <32; k++){
+                    for (let i = 0; i<protoSize; i++) logits[i] += row[6+k] *protos.data[k*protoSize+i];
+                }
+
+                const limits = [inputWidth, inputHeight, inputWidth, inputHeight];
+                const [x1,y1,x2,y2] = Array.from(row.subarray(0, 4), (v, i) => Math.max(0, Math.min(limits[i], Math.round(v))));
+                const color = COLORS[row[5]];
+
+                for (let y=y1; y<y2; y++) {
+                    for (let x=x1; x<x2; x++) {
+                        const px = Math.max(0, Math.min(protoWidth - 1, (x+0.5)/ 4 - 0.5));
+                        const py = Math.max(0, Math.min(protoHeight - 1, (y+0.5)/ 4 - 0.5));
+
+                        const left = Math.floor(px), top = Math.floor(py);
+                        const right = Math.min(left + 1, protoWidth -1), bottom = Math.min(top+1, protoHeight -1)
+                        const dx = px - left, dy = py - top;
+
+                        const logit =
+                            (logits[top * protoWidth + left] * (1 - dx) + logits[top * protoWidth + right] * dx) * (1 - dy) +
+                            (logits[bottom * protoWidth + left] * (1 - dx) + logits[bottom * protoWidth + right] * dx) * dy;
+                        if (logit <= 0) continue;
+
+                        const i = y * inputWidth + x;
+                        union[i] = 1;
+
+                        for (let c=0; c<3; c++) frame.data[i * 4 + c] = (frame.data[i * 4 +c] + color[c]) /2;
+                    }
+                }
+                found.push({ name: CLASSES[row[5]], score: row[4], color, x1, y1, x2, y2});
+            }
+            output.putImageData(frame, 0 ,0);
+            output.lineWidth = 3;
+            output.font = "16px system-ui";
+            for (const item of found) {
+                output.strokeStyle = output.fillStyle = `rgb(${item.color})`;
+                output.strokeRect(item.x1, item.y1, item.x2 - item.x1, item.y2 - item.y1);
+                output.fillText(`${item.name} ${item.score.toFixed(2)}`, item.x1, Math.max(16, item.y1 -6));
+            }
+            const area = 100 * union.reduce((sum, v) => sum + v, 0) / (box.width * box.height);
+
+            status.textContent = `Defects: ${found.length} | Defect area: ${area.toFixed(2)}% | Inference: ${elapsed.toFixed(0)} ms`;
+            table.innerHTML = "<tr><th>Class</th><th>Confidence</th></tr>" +
+              found.map(item => `<tr><td>${item.name}</td><td>${item.score.toFixed(3)}</td></tr>`).join("");
+        }
+    </script>
+</body>
+</html>
